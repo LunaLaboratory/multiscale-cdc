@@ -1,0 +1,21 @@
+[package]
+name = "hashpotato"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Nekomakura"]
+description = "Dependency-free cryptographic hash functions: SHA-2, SHA-3/SHAKE, and BLAKE3"
+readme = "README.md"
+license = "MIT"
+keywords = ["hash", "sha2", "sha3", "blake3", "no-std"]
+categories = ["cryptography", "no-std"]
+
+[lib]
+name = "hashpotato"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

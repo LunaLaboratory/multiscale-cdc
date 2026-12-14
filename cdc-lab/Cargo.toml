@@ -1,0 +1,20 @@
+[package]
+name = "cdc-lab"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Nekomakura"]
+description = "Content-defined chunking experiment harness: baselines, deduplication store, and reproducible metrics"
+readme = "README.md"
+license = "MIT"
+
+[lib]
+name = "cdc_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cdc-lab"
+path = "src/bin/cdc-lab.rs"
+
+[dependencies]
+hashpotato = { path = "../hashpotato" }
