@@ -3506,7 +3506,7 @@ pub fn write_ablation_report(report: &AblationReport, out_dir: &Path) -> Result<
         } else {
             ","
         };
-        let _ = writeln!(json, "    {{\"id\": \"{}\", \"config\": \"{}\", \"pairs\": {}, \"g_data\": {}, \"g_storage\": {}, \"chunk_match_rate\": {}, \"chunk_min\": {}, \"chunk_p50\": {}, \"chunk_p95\": {}, \"chunk_max\": {}, \"at_max_rate\": {}, \"resync_coverage\": {}, \"ns_per_candidate\": {}, \"throughput_mib_s\": {}, \"delta_vs_a0\": {}, \"delta_lcb\": {}, \"delta_ucb\": {}}}{comma}", json_escape(&row.id), json_escape(&row.config), row.pairs, num(row.g_data), num(row.g_storage), num(row.chunk_match_rate), row.chunk_min, row.chunk_p50, row.chunk_p95, row.chunk_max, num(row.at_max_rate), num(row.resync_coverage), num(row.ns_per_candidate), num(row.throughput_mib_s), num(row.delta_vs_a0), num(row.delta_lcb), num(row.delta_ucb));
+        let _ = writeln!(json, "    {{\"id\": \"{}\", \"config\": \"{}\", \"pairs\": {}, \"g_data\": {}, \"g_storage\": {}, \"chunk_match_rate\": {}, \"chunk_min\": {}, \"chunk_p50\": {}, \"chunk_p95\": {}, \"chunk_max\": {}, \"at_max_rate\": {}, \"resync_coverage\": {}, \"ns_per_candidate\": {}, \"throughput_mib_s\": {}, \"delta_vs_a0\": {}, \"delta_lcb\": {}, \"delta_ucb\": {}, \"guard_rejection_rate\": {}, \"g0_rejected_rate\": {}, \"tie_chunk_rate\": {}, \"tie_changed_rate\": {}, \"boundary_change_rate\": {}, \"delta_vs_g0\": {}, \"g0_lcb\": {}, \"g0_ucb\": {}}}{comma}", json_escape(&row.id), json_escape(&row.config), row.pairs, num(row.g_data), num(row.g_storage), num(row.chunk_match_rate), row.chunk_min, row.chunk_p50, row.chunk_p95, row.chunk_max, num(row.at_max_rate), num(row.resync_coverage), num(row.ns_per_candidate), num(row.throughput_mib_s), num(row.delta_vs_a0), num(row.delta_lcb), num(row.delta_ucb), num(row.guard_rejection_rate), num(row.g0_rejected_rate), num(row.tie_chunk_rate), num(row.tie_changed_rate), num(row.boundary_change_rate), num(row.delta_vs_g0), num(row.g0_lcb), num(row.g0_ucb));
     }
     json.push_str("  ],\n  \"by_change\": [\n");
     for (index, (id, pattern, count, value)) in report.by_change.iter().enumerate() {
@@ -3572,7 +3572,7 @@ pub fn write_ablation_report(report: &AblationReport, out_dir: &Path) -> Result<
     md.push_str(
         "\nCandidate set, chunk bounds and selection rule are fixed; only features change.\n\n",
     );
-    md.push_str("\nPaired G_data differences use the same pairs as A0; CI is a 2000-resample repo-cluster bootstrap (95% percentile, seed 0x42493131).\n\n");
+    md.push_str("\nAggregation: the `G_data` column is byte-weighted (pooled total reused bytes / pooled total new bytes over all pairs). The `dG` columns and CIs are pair-based: for each pair, per-pair G_data = reused/new bytes under that config; the paired difference is the unweighted mean over pairs of those per-pair differences, and the CI is a 2000-resample repo-cluster bootstrap (95% percentile, seed 0x42493131) over that paired difference. Therefore a `dG` value generally does NOT equal the difference of the two `G_data` column entries; large pairs dominate the pooled column but not the paired mean.\n\n");
     md.push_str("| id | config | pairs | G_data | G_storage | match | dG vs A0 | repo CI | chunk min/p50/p95/max | at max | resync | ns/cand | MiB/s |\n|:---|:---|---:|---:|---:|---:|---:|---:|:---:|---:|---:|---:|---:|\n");
     for row in &report.rows {
         let _ = writeln!(
@@ -3595,6 +3595,25 @@ pub fn write_ablation_report(report: &AblationReport, out_dir: &Path) -> Result<
             row.resync_coverage,
             row.ns_per_candidate,
             row.throughput_mib_s
+        );
+    }
+    md.push_str("\nHybrid metrics and paired comparison against G0 (S1_rep_raw):\n\n| id | guard reject | G0 rejected | tie chunks | tie changed | boundary changed | dG vs G0 | repo CI |\n|:---|---:|---:|---:|---:|---:|---:|:---:|\n");
+    for row in &report.rows {
+        if !row.config.starts_with("mode=") {
+            continue;
+        }
+        let _ = writeln!(
+            md,
+            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:+.4} | [{:+.4},{:+.4}] |",
+            row.id,
+            row.guard_rejection_rate,
+            row.g0_rejected_rate,
+            row.tie_chunk_rate,
+            row.tie_changed_rate,
+            row.boundary_change_rate,
+            row.delta_vs_g0,
+            row.g0_lcb,
+            row.g0_ucb
         );
     }
     md.push_str("\n| config | change pattern | pairs | mean ΔG vs A0 |\n|:---|:---|---:|---:|\n");

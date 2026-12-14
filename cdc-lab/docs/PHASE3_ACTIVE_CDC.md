@@ -1499,3 +1499,7 @@ without rebuilding. `cdc-lab params` reports `algorithm_version=2`,
 
 Next: B1-A (feature/selection architecture design). CMI is an auxiliary analysis
 only. Attention/Head expansion and 3-B remain on hold.
+
+## B1-A.2 frozen as rejected (2026-12-15)
+
+Fingerprint guard (G1) and tie-break (G2) were evaluated on 12 new validation clusters (360 pairs) against G0 repetition-only. Both collapsed reuse (pooled G_data about 0.405 vs G0 0.670; pair-mean delta about -0.150, repo-cluster CIs entirely negative), under both pooled and pair-mean aggregation. Ties are frequent (about 86% of chunks) but fingerprint resolves them badly. G1/G2 are rejected; the 28 held-out clusters were not consumed. Production remains repetition-only; fingerprint is auxiliary information only; attention/heads and 3-B remain on hold. See B1A2_GUARD_TIEBREAK.md and B1_FREEZE.md (aggregation definitions).

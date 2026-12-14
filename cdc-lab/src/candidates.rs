@@ -1359,6 +1359,22 @@ pub struct AblationRow {
     pub chunk_max: usize,
     /// Fraction of new chunks forced at the maximum size.
     pub at_max_rate: f64,
+    /// Guard: fraction of pool candidates rejected by the median rule.
+    pub guard_rejection_rate: f64,
+    /// Guard: fraction of chunks whose repetition-only choice was rejected.
+    pub g0_rejected_rate: f64,
+    /// Tie-break: fraction of chunks with a tie at the best repetition score.
+    pub tie_chunk_rate: f64,
+    /// Tie-break: fraction of tie chunks whose choice changed.
+    pub tie_changed_rate: f64,
+    /// Fraction of chunks whose hybrid choice differs from repetition-only.
+    pub boundary_change_rate: f64,
+    /// Paired G_data difference against G0 (repetition only).
+    pub delta_vs_g0: f64,
+    /// Repository-cluster bootstrap lower bound of the G0 difference.
+    pub g0_lcb: f64,
+    /// Repository-cluster bootstrap upper bound of the G0 difference.
+    pub g0_ucb: f64,
 }
 
 /// Full feature-ablation report.
@@ -1862,6 +1878,60 @@ impl Scorer {
     }
 }
 
+/// Hybrid repetition/fingerprint mode (B1-A.2).
+///
+/// Fingerprint never becomes the primary score in either mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridMode {
+    /// G1: reject candidates whose fingerprint discontinuity is above the
+    /// pool median, then pick the best remaining repetition candidate.
+    FingerprintGuard,
+    /// G2: fingerprint only breaks exact ties in repetition score.
+    FingerprintTieBreak,
+}
+
+impl HybridMode {
+    /// Stable report label.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FingerprintGuard => "g1_guard",
+            Self::FingerprintTieBreak => "g2_tiebreak",
+        }
+    }
+}
+
+/// Counters collected while a hybrid selection runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HybridStats {
+    /// Chunks with a non-empty candidate pool.
+    pub chunks: usize,
+    /// Chunks whose candidate pool was empty (forced boundary).
+    pub pool_empty: usize,
+    /// Chunks with more than one candidate tied at the best repetition score.
+    pub tied_chunks: usize,
+    /// Tie chunks where the hybrid choice differs from the repetition-only choice.
+    pub tie_changed: usize,
+    /// Candidates examined by the guard across all chunks.
+    pub guard_pool: usize,
+    /// Candidates rejected by the guard median rule.
+    pub guard_rejected: usize,
+    /// Chunks where the repetition-only choice was rejected by the guard.
+    pub g0_rejected: usize,
+    /// Chunks where the hybrid choice differs from the repetition-only choice.
+    pub changed: usize,
+}
+
+/// Configuration for a hybrid selection experiment.
+#[derive(Clone, Debug)]
+pub struct HybridSelection {
+    /// Hybrid mode.
+    pub mode: HybridMode,
+    /// Half-width of the repetition observation.
+    pub repetition_window: usize,
+    /// Fingerprint window in bytes (the A0 window is 32).
+    pub fingerprint_window: usize,
+}
+
 /// Feature-based scoring configuration for boundary selection.
 #[derive(Clone, Debug)]
 pub struct FeatureSelection {
@@ -1889,6 +1959,15 @@ fn feature_continuity(
         }
     }
     score
+}
+
+/// Fingerprint continuity: popcount of the XOR between the fingerprint before
+/// and at the candidate. This is the A0 score.
+fn fingerprint_continuity(data: &[u8], candidate: usize, window: usize) -> u64 {
+    let before = candidate.saturating_sub(window);
+    let left = window_fingerprint(data, before);
+    let right = window_fingerprint(data, candidate);
+    (left ^ right).count_ones() as u64
 }
 
 /// Alternative scorer: Hamming distance between quantized feature values.
@@ -1964,6 +2043,7 @@ pub struct CandidateChunker {
     selection: Selection,
     config: ChunkConfig,
     feature_selection: Option<FeatureSelection>,
+    hybrid: Option<HybridSelection>,
 }
 
 impl CandidateChunker {
@@ -1982,6 +2062,7 @@ impl CandidateChunker {
             selection,
             config,
             feature_selection,
+            hybrid: None,
         }
     }
 
@@ -1997,6 +2078,23 @@ impl CandidateChunker {
             selection,
             config,
             feature_selection: Some(feature_selection),
+            hybrid: None,
+        }
+    }
+
+    /// Creates a chunker with a hybrid repetition/fingerprint rule.
+    pub fn with_hybrid(
+        generator: CandidateGenerator,
+        selection: Selection,
+        config: ChunkConfig,
+        hybrid: HybridSelection,
+    ) -> Self {
+        Self {
+            generator,
+            selection,
+            config,
+            feature_selection: None,
+            hybrid: Some(hybrid),
         }
     }
 
@@ -2022,11 +2120,28 @@ impl CandidateChunker {
             selection,
             config: self.config,
             feature_selection: self.feature_selection.clone(),
+            hybrid: self.hybrid.clone(),
         }
     }
 
     /// Selects chunk ends from candidates under min/max constraints.
     pub fn chunk_ends(&self, data: &[u8], candidates: &[usize]) -> Vec<usize> {
+        self.chunk_ends_inner(data, candidates, None)
+    }
+
+    /// Same as [`Self::chunk_ends`], also returning hybrid-selection counters.
+    pub fn chunk_ends_stats(&self, data: &[u8], candidates: &[usize]) -> (Vec<usize>, HybridStats) {
+        let mut stats = HybridStats::default();
+        let ends = self.chunk_ends_inner(data, candidates, Some(&mut stats));
+        (ends, stats)
+    }
+
+    fn chunk_ends_inner(
+        &self,
+        data: &[u8],
+        candidates: &[usize],
+        mut stats: Option<&mut HybridStats>,
+    ) -> Vec<usize> {
         let data_len = data.len();
         if data_len == 0 {
             return Vec::new();
@@ -2076,7 +2191,103 @@ impl CandidateChunker {
                 };
                 chosen.map(|(end, _)| *end)
             });
-            let chosen = if let Some(end) = feature_chosen {
+            let mut hybrid_chosen: Option<usize> = None;
+            if let Some(hybrid) = self.hybrid.as_ref() {
+                if nearby.is_empty() {
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.pool_empty += 1;
+                    }
+                } else {
+                    let repetition: Vec<(usize, u64)> = nearby
+                        .iter()
+                        .map(|end| {
+                            (
+                                *end,
+                                feature_continuity(
+                                    data,
+                                    *end,
+                                    &[crate::features::FeatureKind::Repetition],
+                                    &[hybrid.repetition_window],
+                                ),
+                            )
+                        })
+                        .collect();
+                    let fingerprint: Vec<(usize, u64)> = nearby
+                        .iter()
+                        .map(|end| {
+                            (
+                                *end,
+                                fingerprint_continuity(data, *end, hybrid.fingerprint_window),
+                            )
+                        })
+                        .collect();
+                    let best = repetition
+                        .iter()
+                        .map(|(_, score)| *score)
+                        .min()
+                        .unwrap_or(0);
+                    let tied = repetition
+                        .iter()
+                        .filter(|(_, score)| *score == best)
+                        .count();
+                    let g0_choice = repetition
+                        .iter()
+                        .min_by_key(|(end, score)| (*score, *end))
+                        .map(|(end, _)| *end);
+                    let mut rejected = 0usize;
+                    let mut g0_rejected = false;
+                    hybrid_chosen = match hybrid.mode {
+                        HybridMode::FingerprintGuard => {
+                            let mut values: Vec<u64> =
+                                fingerprint.iter().map(|(_, value)| *value).collect();
+                            values.sort_unstable();
+                            let median = values[values.len() / 2];
+                            rejected = fingerprint
+                                .iter()
+                                .filter(|(_, discontinuity)| *discontinuity > median)
+                                .count();
+                            g0_rejected = g0_choice
+                                .and_then(|choice| {
+                                    fingerprint
+                                        .iter()
+                                        .find(|(end, _)| *end == choice)
+                                        .map(|(_, discontinuity)| *discontinuity > median)
+                                })
+                                .unwrap_or(false);
+                            repetition
+                                .iter()
+                                .zip(&fingerprint)
+                                .filter(|(_, (_, discontinuity))| *discontinuity <= median)
+                                .min_by_key(|((end, score), (_, discontinuity))| {
+                                    (*score, *discontinuity, *end)
+                                })
+                                .map(|((end, _), _)| *end)
+                        }
+                        HybridMode::FingerprintTieBreak => repetition
+                            .iter()
+                            .zip(&fingerprint)
+                            .filter(|((_, score), _)| *score == best)
+                            .min_by_key(|((end, _), (_, discontinuity))| (*discontinuity, *end))
+                            .map(|((end, _), _)| *end),
+                    };
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.chunks += 1;
+                        stats.guard_pool += fingerprint.len();
+                        stats.guard_rejected += rejected;
+                        stats.g0_rejected += usize::from(g0_rejected);
+                        if tied > 1 {
+                            stats.tied_chunks += 1;
+                        }
+                        if hybrid_chosen != g0_choice {
+                            stats.changed += 1;
+                            if tied > 1 {
+                                stats.tie_changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let chosen = if let Some(end) = hybrid_chosen.or(feature_chosen) {
                 Some(end)
             } else {
                 match self.selection {

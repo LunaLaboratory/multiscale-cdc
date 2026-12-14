@@ -21,10 +21,10 @@ use cdc_lab::candidates::{
     AblationRow, BenchReport, BenchRow, BootstrapReport, BootstrapRow, CandidateChunker,
     CandidateGenerator, CandidateReport, CandidateRow, CandidateStats, CategoryRow,
     ClassifierCheckReport, ClassifierCheckRow, CompressionFormatRow, CompressionRow, ControlReport,
-    ControlRow, E2EReport, E2ERow, FastMod, FeatureSelection, FinalReport, FinalRow, MicroReport,
-    MicroRow, MicroStat, PairDiagRow, ParamSpec, ParamsReport, PatternReport, PatternRow,
-    ProfileReport, ProfileRow, RecoveryReport, RecoveryRow, ResyncReport, ResyncRow, Scorer,
-    Selection, StreamReport, StreamRow,
+    ControlRow, E2EReport, E2ERow, FastMod, FeatureSelection, FinalReport, FinalRow, HybridMode,
+    HybridSelection, HybridStats, MicroReport, MicroRow, MicroStat, PairDiagRow, ParamSpec,
+    ParamsReport, PatternReport, PatternRow, ProfileReport, ProfileRow, RecoveryReport,
+    RecoveryRow, ResyncReport, ResyncRow, Scorer, Selection, StreamReport, StreamRow,
 };
 use cdc_lab::change_pattern::{classify as classify_change, ChangePattern};
 use cdc_lab::chunker::{ChunkConfig, Chunker, ChunkerSpec};
@@ -6093,17 +6093,31 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
             scorer,
         })
     };
-    // Signal x Scorer factorial. Observation window and candidate set are fixed.
-    let configs: Vec<(&str, Option<FeatureSelection>)> = vec![
-        ("S0_A0_production", None),
-        ("S1_rep_raw", make(vec![r], Scorer::Raw)),
-        ("S2_fp_raw", make(vec![f], Scorer::Raw)),
-        ("S3_rep_minmax", make(vec![r], Scorer::PairNormalized)),
-        ("S4_fp_minmax", make(vec![f], Scorer::PairNormalized)),
-        ("S5_rep_hamming", make(vec![r], Scorer::HammingBits)),
-        ("S6_fp_hamming", make(vec![f], Scorer::HammingBits)),
-        ("S7_rep_rankmax", make(vec![r], Scorer::RankMax)),
-        ("S8_fp_rankmax", make(vec![f], Scorer::RankMax)),
+    // Signal x Scorer factorial plus the B1-A.2 guard/tie-break variants.
+    // Observation window and candidate set are fixed.
+    let hybrid = |mode: HybridMode| {
+        Some(HybridSelection {
+            mode,
+            repetition_window: 256,
+            fingerprint_window: 32,
+        })
+    };
+    let configs: Vec<(&str, Option<FeatureSelection>, Option<HybridSelection>)> = vec![
+        ("S0_A0_production", None, None),
+        ("S1_rep_raw", make(vec![r], Scorer::Raw), None),
+        ("S2_fp_raw", make(vec![f], Scorer::Raw), None),
+        ("S3_rep_minmax", make(vec![r], Scorer::PairNormalized), None),
+        ("S4_fp_minmax", make(vec![f], Scorer::PairNormalized), None),
+        ("S5_rep_hamming", make(vec![r], Scorer::HammingBits), None),
+        ("S6_fp_hamming", make(vec![f], Scorer::HammingBits), None),
+        ("S7_rep_rankmax", make(vec![r], Scorer::RankMax), None),
+        ("S8_fp_rankmax", make(vec![f], Scorer::RankMax), None),
+        ("G1_fp_guard", None, hybrid(HybridMode::FingerprintGuard)),
+        (
+            "G2_fp_tiebreak",
+            None,
+            hybrid(HybridMode::FingerprintTieBreak),
+        ),
     ];
     let contents: Vec<Vec<u8>> = pairs.iter().map(|pair| pair.new.clone()).collect();
     let metadata = MetadataModel::default();
@@ -6152,15 +6166,23 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
     let mut rows = Vec::new();
     let mut per_pair_g: Vec<Vec<f64>> = Vec::new();
     let mut stored_bytes: Vec<u64> = Vec::new();
-    for (id, feature_selection) in configs {
-        let chunker = match &feature_selection {
-            Some(selection) => CandidateChunker::with_features(
+    for (id, feature_selection, hybrid_selection) in configs {
+        let chunker = match (&feature_selection, &hybrid_selection) {
+            (Some(selection), _) => CandidateChunker::with_features(
                 generator.clone(),
                 Selection::Fingerprint,
                 config,
                 selection.clone(),
             ),
-            None => CandidateChunker::new(generator.clone(), Selection::Fingerprint, config),
+            (None, Some(hybrid)) => CandidateChunker::with_hybrid(
+                generator.clone(),
+                Selection::Fingerprint,
+                config,
+                hybrid.clone(),
+            ),
+            (None, None) => {
+                CandidateChunker::new(generator.clone(), Selection::Fingerprint, config)
+            }
         };
         let started = Instant::now();
         let mut reused = 0u64;
@@ -6171,10 +6193,22 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
         let mut new_chunks = 0u64;
         let mut sizes: Vec<usize> = Vec::new();
         let mut at_max = 0usize;
+        let mut hybrid_stats = HybridStats::default();
         let mut pair_rates = Vec::with_capacity(pairs.len());
         for pair in &pairs {
             let candidates = chunker.candidates(&pair.new);
             candidates_total += candidates.len();
+            if hybrid_selection.is_some() {
+                let (_, hstats) = chunker.chunk_ends_stats(&pair.new, &candidates);
+                hybrid_stats.chunks += hstats.chunks;
+                hybrid_stats.pool_empty += hstats.pool_empty;
+                hybrid_stats.tied_chunks += hstats.tied_chunks;
+                hybrid_stats.tie_changed += hstats.tie_changed;
+                hybrid_stats.guard_pool += hstats.guard_pool;
+                hybrid_stats.guard_rejected += hstats.guard_rejected;
+                hybrid_stats.g0_rejected += hstats.g0_rejected;
+                hybrid_stats.changed += hstats.changed;
+            }
             let stats = evaluate_pair(&chunker, pair);
             reused += stats.reused_bytes;
             new_bytes += stats.new_bytes;
@@ -6207,20 +6241,27 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
                 .copied()
                 .unwrap_or(0)
         };
-        let description = feature_selection
-            .map(|selection| {
-                format!(
-                    "features={:?}, windows={:?}, scorer={}",
-                    selection
-                        .kinds
-                        .iter()
-                        .map(|kind| kind.as_str())
-                        .collect::<Vec<_>>(),
-                    selection.windows,
-                    selection.scorer.as_str()
-                )
-            })
-            .unwrap_or_else(|| "production fingerprint continuity".to_string());
+        let description = if let Some(selection) = &feature_selection {
+            format!(
+                "features={:?}, windows={:?}, scorer={}",
+                selection
+                    .kinds
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>(),
+                selection.windows,
+                selection.scorer.as_str()
+            )
+        } else if let Some(hybrid) = &hybrid_selection {
+            format!(
+                "mode={}, repetition_window={}, fingerprint_window={}",
+                hybrid.mode.as_str(),
+                hybrid.repetition_window,
+                hybrid.fingerprint_window
+            )
+        } else {
+            "production fingerprint continuity".to_string()
+        };
         rows.push(AblationRow {
             id: id.to_string(),
             config: description,
@@ -6257,6 +6298,34 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
             } else {
                 at_max as f64 / sizes.len() as f64
             },
+            guard_rejection_rate: if hybrid_stats.guard_pool == 0 {
+                0.0
+            } else {
+                hybrid_stats.guard_rejected as f64 / hybrid_stats.guard_pool as f64
+            },
+            g0_rejected_rate: if hybrid_stats.chunks == 0 {
+                0.0
+            } else {
+                hybrid_stats.g0_rejected as f64 / hybrid_stats.chunks as f64
+            },
+            tie_chunk_rate: if hybrid_stats.chunks == 0 {
+                0.0
+            } else {
+                hybrid_stats.tied_chunks as f64 / hybrid_stats.chunks as f64
+            },
+            tie_changed_rate: if hybrid_stats.tied_chunks == 0 {
+                0.0
+            } else {
+                hybrid_stats.tie_changed as f64 / hybrid_stats.tied_chunks as f64
+            },
+            boundary_change_rate: if hybrid_stats.chunks == 0 {
+                0.0
+            } else {
+                hybrid_stats.changed as f64 / hybrid_stats.chunks as f64
+            },
+            delta_vs_g0: 0.0,
+            g0_lcb: 0.0,
+            g0_ucb: 0.0,
         });
         per_pair_g.push(pair_rates);
         stored_bytes.push(stored);
@@ -6281,6 +6350,20 @@ fn feature_ablation_command(args: Vec<String>) -> Result<(), String> {
             row.delta_vs_a0 = interval.mean;
             row.delta_lcb = interval.lcb;
             row.delta_ucb = interval.ucb;
+        }
+    }
+    if let Some(g0_index) = rows.iter().position(|row| row.id == "S1_rep_raw") {
+        let g0 = per_pair_g[g0_index].clone();
+        for (index, row) in rows.iter_mut().enumerate() {
+            let paired: Vec<(String, f64)> = pair_repos
+                .iter()
+                .zip(g0.iter().zip(&per_pair_g[index]))
+                .map(|(repo, (base, current))| (repo.clone(), current - base))
+                .collect();
+            let interval = bootstrap_cluster_ci(&paired, 2000, 0x4249_3131);
+            row.delta_vs_g0 = interval.mean;
+            row.g0_lcb = interval.lcb;
+            row.g0_ucb = interval.ucb;
         }
     }
     let mut by_change: Vec<(String, String, usize, f64)> = Vec::new();

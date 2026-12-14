@@ -62,6 +62,14 @@ All numbers are paired ΔG_data against A0 on the same pairs, with repo-cluster
 bootstrap intervals. Full per-config tables are in `FEATURE_SPEC_B1.md` and
 `TEST4_DATASET.md`.
 
+Aggregation (important): the `G_data` columns are **byte-weighted** (pooled
+reused bytes / pooled new bytes), whereas every `ΔG` is the **unweighted mean
+over pairs** of per-pair paired differences, with the CI bootstrapped over that
+same statistic (section 4). The two therefore do not subtract exactly. Pooled
+differences for the three splits above are +0.0226 (validation), +0.0210
+(held-out test) and +0.0370 (test4) - same sign and conclusion as the paired
+ΔG values +0.0260 / +0.0205 / +0.0382.
+
 | split | pairs / repos | A0 G_data | F2 G_data | ΔG | repo 95% CI |
 |:---|---:|---:|---:|---:|:---|
 | validation | 810 / 27 | 0.6047 | 0.6273 | +0.0260 | [+0.0146,+0.0367] |
@@ -93,6 +101,9 @@ transfer to boundary quality. Statistical independence is not usefulness.
 ## 4. Bootstrap conditions
 
 - Unit: version pair; statistic: per-pair G_data = reused bytes / new bytes.
+  The reported ΔG is the unweighted mean over pairs of the per-pair paired
+  difference; the displayed `G_data` aggregate is byte-weighted pooled, so ΔG
+  is not the arithmetic difference of the two displayed `G_data` values.
 - Clusters: repositories. Pairs from the same repository are resampled together.
 - Resamples: 2000; interval: 95% percentile; seed: `0x42493131`.
 - Comparison: paired differences against A0 on identical pairs and candidate sets.
